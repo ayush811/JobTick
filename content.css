@@ -1,0 +1,44 @@
+/* JobTick — minimal, non-intrusive styling layered on top of Tesla's page */
+
+.jobtick-title-wrap {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+}
+
+input.jobtick-checkbox {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #2e7d46;
+}
+
+.jobtick-applied-row {
+  position: relative;
+}
+
+/* This class is now applied to the title+meta content box itself (see
+   findRow() in content.js), which is already tightly sized to the visible
+   text — not to Tesla's virtualized <li> row slot, which is padded well
+   beyond the visible content. So instead of shrinking an oversized box,
+   we draw a small halo just a few px past the content's own edges. */
+.jobtick-applied-row::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  left: -6px;
+  right: -6px;
+  background-color: rgba(46, 125, 70, 0.08);
+  border-radius: 6px;
+  z-index: -1;
+  pointer-events: none;
+  transition: background-color 0.15s ease;
+}
+
+.jobtick-applied-row .jobtick-title-wrap a {
+  text-decoration: line-through;
+  opacity: 0.7;
+}

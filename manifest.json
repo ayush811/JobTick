@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "JobTick",
+  "version": "1.0.0",
+  "description": "Track which Tesla job listings you've applied to, right on the careers search page.",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.tesla.com/careers/search/*", "https://tesla.com/careers/search/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
