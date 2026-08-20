@@ -24,15 +24,31 @@ h1 {
   color: #666;
 }
 
-#job-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  max-height: 340px;
+#job-groups {
+  max-height: 380px;
   overflow-y: auto;
 }
 
-#job-list li {
+#job-groups section + section {
+  border-top: 1px solid #e5e5e5;
+}
+
+#job-groups h2 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #888;
+  margin: 0;
+  padding: 10px 14px 4px;
+}
+
+#job-groups ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+#job-groups li {
   padding: 8px 14px;
   border-bottom: 1px solid #f0f0f0;
   display: flex;
@@ -40,19 +56,19 @@ h1 {
   gap: 2px;
 }
 
-#job-list a {
+#job-groups a {
   font-size: 13px;
   color: #171a20;
   text-decoration: none;
   font-weight: 500;
 }
 
-#job-list a:hover {
+#job-groups a:hover {
   text-decoration: underline;
   color: #2e7d46;
 }
 
-#job-list .applied-at {
+#job-groups .updated-at {
   font-size: 11px;
   color: #888;
 }

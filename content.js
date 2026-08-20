@@ -1,119 +1,176 @@
-// JobTick content script — runs on Tesla's careers search page.
+// JobTick content script.
 //
-// Tesla renders the job list with react-virtuoso, a *virtualized* list:
-// only rows near the viewport exist in the DOM at any moment, and as the
-// user scrolls, React recycles/reuses <li> nodes for different jobs rather
-// than always creating fresh ones. That has two consequences we design
-// around below:
-//   1. New rows can appear at any time -> MutationObserver, not a one-shot scan.
-//   2. A row's DOM node can silently start representing a *different* job
-//      than it did a moment ago -> we can't just check "does this row
-//      already have a checkbox", we must also verify the checkbox still
-//      matches the job currently rendered in that row.
+// Runs on multiple job-board sites, each with a different DOM shape, so the
+// site-specific bits (how to find a job link, its title element, what to
+// highlight, what to hide when filtering) live in SITE_ADAPTERS below. The
+// rest of the file is shared logic.
 //
-// We deliberately avoid Tesla's hashed CSS-module class names (e.g.
-// "style_SearchListItem__g5cad") since those are build artifacts that can
-// change on any Tesla deploy. Instead we key off the one thing that's
-// structurally guaranteed: an <a> whose href points at a job posting.
+// Tesla's job list is virtualized (react-virtuoso): only rows near the
+// viewport exist in the DOM, and as the user scrolls, React recycles <li>
+// nodes to represent different jobs rather than creating new ones. That
+// means a row's DOM node can silently start representing a different job
+// than it did a moment ago, so we can't trust "this row already has a
+// control" — we re-verify against the currently-rendered job on every pass.
+// Zipline's list is a plain CSS grid (not virtualized), so this is mostly a
+// non-issue there, but the same code path handles it fine either way.
 
 (function () {
   'use strict';
 
-  const JOB_LINK_SELECTOR = 'a[href*="/careers/search/job/"]';
-  const CHECKBOX_CLASS = 'jobtick-checkbox';
-  const ROW_APPLIED_CLASS = 'jobtick-applied-row';
   const TITLE_WRAP_CLASS = 'jobtick-title-wrap';
+  const CONTROL_CLASS = 'jobtick-status-btn';
+  const STATE_CLASSES = ['jobtick-state-to-apply', 'jobtick-state-applied'];
 
-  /** @type {Map<string, {title: string, url: string}>} */
-  const appliedCache = new Map();
+  // 'none' -> not tracked. 'to_apply' -> yellow, need to apply.
+  // 'applied' -> green, already applied (title struck through).
+  function nextState(state) {
+    if (state === 'to_apply') return 'applied';
+    if (state === 'applied') return 'none';
+    return 'to_apply';
+  }
+
+  const SITE_ADAPTERS = [
+    {
+      id: 'tesla',
+      matchesHost: (host) => /(^|\.)tesla\.com$/.test(host),
+      jobLinkSelector: 'a[href*="/careers/search/job/"]',
+      getTitleEl: (anchor) => anchor, // Tesla's <a> wraps only the title text.
+      // The row to hide when filtering. The <li> is a virtuoso slot padded
+      // well beyond the visible content, but hiding it (not just its
+      // content) is what actually removes it from layout.
+      getRowEl: (anchor) => anchor.closest('li') || anchor.parentElement,
+      // The box to highlight: climb from the title until we find the
+      // ancestor whose *parent* also has a <button> sibling ("Learn More")
+      // — that ancestor is just the title+meta content, excluding both the
+      // button and the virtualized slot's empty padding.
+      getHighlightEl: (anchor, titleEl, wrapEl) => {
+        let el = wrapEl;
+        for (let hops = 0; el && el.parentElement && hops < 6; hops++) {
+          const parent = el.parentElement;
+          const hasButtonSibling = Array.from(parent.children).some((c) => c.tagName === 'BUTTON');
+          if (hasButtonSibling) return el;
+          el = parent;
+        }
+        return anchor.closest('li') || wrapEl;
+      },
+    },
+    {
+      id: 'zipline',
+      matchesHost: (host) => /(^|\.)zipline\.com$/.test(host),
+      jobLinkSelector: 'a[href*="/open-roles/"]',
+      // Exclude non-job links that happen to contain "/open-roles/" (e.g. a
+      // "skip to content" anchor with a #hash, or the bare listing page).
+      isValidLink: (anchor) => /^\/open-roles\/\d+$/.test(new URL(anchor.href).pathname),
+      getTitleEl: (anchor) => anchor.querySelector('h3') || anchor,
+      // Each card is wrapped in its own single-child grid-item div; hiding
+      // that (not the <a> itself) is what cleanly removes it from the grid.
+      getRowEl: (anchor) => anchor.parentElement || anchor,
+      // The whole card is just [title, company/location] — no extra button
+      // to avoid — so the whole anchor is the right thing to highlight.
+      getHighlightEl: (anchor) => anchor,
+    },
+  ];
+
+  const activeAdapter = SITE_ADAPTERS.find((a) => a.matchesHost(location.hostname));
+  if (!activeAdapter) return;
+
+  /** @type {Map<string, 'to_apply' | 'applied'>} */
+  const stateCache = new Map();
 
   let observer = null;
   let rescanScheduled = false;
+  let currentFilter = 'all'; // 'all' | 'to_apply' | 'applied'
+  let filterEl = null;
 
   function jobIdFromAnchor(anchor) {
     try {
-      return new URL(anchor.href, location.href).pathname;
+      const u = new URL(anchor.href, location.href);
+      return u.origin + u.pathname;
     } catch (e) {
       return anchor.getAttribute('href');
     }
   }
 
-  function findRow(anchor) {
-    // Highlight only the title+meta content box, not the whole <li>.
-    // Tesla's list is virtualized (react-virtuoso): every <li> is padded
-    // out to a fixed row slot (measured ~100px) regardless of actual
-    // content height (~56px), and the divider between rows is a ::after
-    // pseudo-element drawn near that slot's outer edge. A background sized
-    // to the <li> either bleeds into the divider/next row or, if inset,
-    // still overlaps the "Learn More" button which is also inside the
-    // <li>. So instead we climb from the title link until we find the
-    // ancestor whose *parent* also has a <button> sibling — that ancestor
-    // is the title+meta box, which naturally excludes both the button and
-    // the slot's empty padding.
-    let el = anchor.parentElement;
-    for (let hops = 0; el && el.parentElement && hops < 6; hops++) {
-      const parent = el.parentElement;
-      const hasButtonSibling = Array.from(parent.children).some((c) => c.tagName === 'BUTTON');
-      if (hasButtonSibling) return el;
-      el = parent;
+  function ensureWrap(titleEl) {
+    let wrap = titleEl.parentElement;
+    if (!wrap || !wrap.classList.contains(TITLE_WRAP_CLASS)) {
+      wrap = document.createElement('span');
+      wrap.className = TITLE_WRAP_CLASS;
+      titleEl.parentElement.insertBefore(wrap, titleEl);
+      wrap.appendChild(titleEl);
     }
-    return anchor.closest('li') || anchor.parentElement;
+    let control = wrap.querySelector(':scope > button.' + CONTROL_CLASS);
+    if (!control) {
+      control = document.createElement('button');
+      control.type = 'button';
+      control.className = CONTROL_CLASS;
+      wrap.insertBefore(control, titleEl);
+    }
+    return { wrap, control };
   }
 
-  function ensureCheckbox(anchor) {
-    const wrap = anchor.parentElement;
-    let checkbox = wrap.querySelector(':scope > input.' + CHECKBOX_CLASS);
-    if (checkbox) return checkbox;
-
-    wrap.classList.add(TITLE_WRAP_CLASS);
-    checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.className = CHECKBOX_CLASS;
-    checkbox.setAttribute('aria-label', 'Mark job as applied');
-    // Prevent the click from bubbling into the row/title link handlers.
-    checkbox.addEventListener('click', (e) => e.stopPropagation());
-    wrap.insertBefore(checkbox, anchor);
-    return checkbox;
+  function applyVisualState(control, highlightEl, state) {
+    control.dataset.state = state;
+    control.setAttribute(
+      'aria-label',
+      state === 'to_apply' ? 'Marked: need to apply' : state === 'applied' ? 'Marked: applied' : 'Mark job status'
+    );
+    if (highlightEl) {
+      highlightEl.classList.remove(...STATE_CLASSES);
+      if (state === 'to_apply') highlightEl.classList.add('jobtick-state-to-apply');
+      if (state === 'applied') highlightEl.classList.add('jobtick-state-applied');
+    }
   }
 
-  function setChecked(jobId, title, url, checked) {
-    if (checked) {
-      appliedCache.set(jobId, { title, url });
-      chrome.storage.sync.set({
-        [jobId]: { title, url, appliedAt: Date.now() },
-      });
-    } else {
-      appliedCache.delete(jobId);
+  function setState(jobId, title, url, state) {
+    if (state === 'none') {
+      stateCache.delete(jobId);
       chrome.storage.sync.remove(jobId);
+    } else {
+      stateCache.set(jobId, state);
+      chrome.storage.sync.set({ [jobId]: { title, url, status: state, updatedAt: Date.now() } });
     }
+  }
+
+  function applyRowFilter(rowEl, state) {
+    const visible =
+      currentFilter === 'all' ||
+      (currentFilter === 'to_apply' && state === 'to_apply') ||
+      (currentFilter === 'applied' && state === 'applied');
+    rowEl.style.display = visible ? '' : 'none';
   }
 
   function processRow(anchor) {
+    if (activeAdapter.isValidLink && !activeAdapter.isValidLink(anchor)) return;
+
     const jobId = jobIdFromAnchor(anchor);
     if (!jobId) return;
 
-    const title = anchor.textContent.trim();
+    const titleEl = activeAdapter.getTitleEl(anchor);
+    const title = titleEl.textContent.trim();
     const url = anchor.href;
-    const row = findRow(anchor);
-    const checkbox = ensureCheckbox(anchor);
 
-    // Re-bind on every pass (row nodes get recycled by virtuoso, so a
-    // listener bound to a stale jobId would silently write to the wrong
-    // job). Overwriting onchange is cheap and avoids listener buildup.
-    checkbox.dataset.jobId = jobId;
-    checkbox.onchange = () => {
-      setChecked(jobId, title, url, checkbox.checked);
-      if (row) row.classList.toggle(ROW_APPLIED_CLASS, checkbox.checked);
+    const { wrap, control } = ensureWrap(titleEl);
+    const highlightEl = activeAdapter.getHighlightEl(anchor, titleEl, wrap);
+    const rowEl = activeAdapter.getRowEl(anchor);
+
+    control.dataset.jobId = jobId;
+    control.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const state = nextState(control.dataset.state || 'none');
+      setState(jobId, title, url, state);
+      applyVisualState(control, highlightEl, state);
+      if (rowEl) applyRowFilter(rowEl, state);
     };
 
-    const isApplied = appliedCache.has(jobId);
-    checkbox.checked = isApplied;
-    if (row) row.classList.toggle(ROW_APPLIED_CLASS, isApplied);
+    const state = stateCache.get(jobId) || 'none';
+    applyVisualState(control, highlightEl, state);
+    if (rowEl) applyRowFilter(rowEl, state);
   }
 
   function scanAllRows() {
-    const anchors = document.querySelectorAll(JOB_LINK_SELECTOR);
-    anchors.forEach(processRow);
+    document.querySelectorAll(activeAdapter.jobLinkSelector).forEach(processRow);
   }
 
   function scheduleRescan() {
@@ -125,10 +182,33 @@
     });
   }
 
+  function ensureFilterWidget() {
+    if (filterEl) return filterEl;
+    filterEl = document.createElement('div');
+    filterEl.id = 'jobtick-filter';
+    const options = [
+      ['all', 'All'],
+      ['to_apply', 'To apply'],
+      ['applied', 'Applied'],
+    ];
+    for (const [value, label] of options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      btn.dataset.value = value;
+      btn.className = value === currentFilter ? 'active' : '';
+      btn.onclick = () => {
+        currentFilter = value;
+        filterEl.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === value));
+        scanAllRows();
+      };
+      filterEl.appendChild(btn);
+    }
+    document.body.appendChild(filterEl);
+    return filterEl;
+  }
+
   function startObserving() {
-    // Prefer watching virtuoso's item-list container directly; fall back
-    // to <main>, then <body>, so we degrade gracefully if Tesla changes
-    // markup rather than breaking outright.
     const target =
       document.querySelector('[data-testid="virtuoso-item-list"]') ||
       document.querySelector('main') ||
@@ -139,30 +219,57 @@
     observer.observe(target, { childList: true, subtree: true });
   }
 
-  function init() {
-    chrome.storage.sync.get(null, (items) => {
-      for (const [jobId, data] of Object.entries(items || {})) {
-        if (data && typeof data === 'object' && data.url) {
-          appliedCache.set(jobId, { title: data.title, url: data.url });
+  // Older versions of this extension keyed storage by URL pathname alone
+  // (e.g. "/careers/search/job/xyz-123"), which risks collisions now that
+  // multiple sites are supported, and had no tri-state "status" field
+  // (a stored entry always meant "applied"). Migrate those forward.
+  function migrateLegacyEntries(items) {
+    const updates = {};
+    const removals = [];
+    for (const [key, data] of Object.entries(items)) {
+      if (!data || typeof data !== 'object' || !data.url) continue;
+      const needsRekey = key.startsWith('/');
+      const needsStatus = !data.status;
+      if (!needsRekey && !needsStatus) continue;
+      let newKey = key;
+      if (needsRekey) {
+        try {
+          const u = new URL(data.url);
+          newKey = u.origin + u.pathname;
+        } catch (e) {
+          continue;
         }
       }
+      updates[newKey] = { title: data.title, url: data.url, status: data.status || 'applied', updatedAt: data.updatedAt || Date.now() };
+      if (needsRekey) removals.push(key);
+    }
+    if (Object.keys(updates).length) chrome.storage.sync.set(updates);
+    if (removals.length) chrome.storage.sync.remove(removals);
+    return updates;
+  }
+
+  function init() {
+    chrome.storage.sync.get(null, (items) => {
+      const migrated = migrateLegacyEntries(items || {});
+      const merged = { ...items, ...migrated };
+      for (const [jobId, data] of Object.entries(merged)) {
+        if (data && typeof data === 'object' && data.url && data.status) {
+          stateCache.set(jobId, data.status);
+        }
+      }
+      ensureFilterWidget();
       scanAllRows();
       startObserving();
     });
   }
 
-  // Keep in sync if storage changes elsewhere (popup "clear all", or the
-  // same account syncing changes from another tab/device).
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'sync') return;
     for (const [key, change] of Object.entries(changes)) {
-      if (change.newValue) {
-        appliedCache.set(key, {
-          title: change.newValue.title,
-          url: change.newValue.url,
-        });
+      if (change.newValue && change.newValue.status) {
+        stateCache.set(key, change.newValue.status);
       } else {
-        appliedCache.delete(key);
+        stateCache.delete(key);
       }
     }
     scanAllRows();
@@ -175,12 +282,12 @@
   }
 
   // The job list often finishes its first AJAX load slightly after
-  // document_idle fires. Retry a couple of times early on in case the
-  // very first scan runs before any rows exist yet.
+  // document_idle fires. Retry a couple of times early on in case the very
+  // first scan runs before any rows exist yet.
   let bootAttempts = 0;
   const bootInterval = setInterval(() => {
     bootAttempts++;
-    if (document.querySelector(JOB_LINK_SELECTOR) || bootAttempts > 20) {
+    if (document.querySelector(activeAdapter.jobLinkSelector) || bootAttempts > 20) {
       clearInterval(bootInterval);
       scanAllRows();
       if (!observer) startObserving();
